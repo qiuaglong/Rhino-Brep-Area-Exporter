@@ -77,44 +77,75 @@ def collect_objects():
     return polysurfaces, annotations
 
 
-def match_by_proximity(polysurfaces, ann_map):
-    """Match each polysurface to the nearest text annotation.
+def match_by_proximity(polysurfaces, ann_map, max_distance=None):
+    """Match each polysurface to the nearest text annotation using one-to-one matching.
+
+    Pairs are formed greedily by global distance order: the closest
+    (polysurface, annotation) pair is matched first, then both are
+    removed from the pool.  No annotation or polysurface is ever reused.
 
     ann_map: {obj_id: (text_string, Point3d)}
+    max_distance: optional distance threshold; pairs beyond this are dropped.
     Returns: [(ps_id, annotation_text), ...]
     """
-    result = []
+    # Build all valid candidate pairs with their distances
+    candidates = []  # (distance, ps_id, ann_id, ann_text)
     for ps_id in polysurfaces:
         centroid = get_centroid_point(ps_id)
         if centroid is None:
             continue
-        best_dist = float('inf')
-        best_text = None
         for ann_id, (text, point) in ann_map.iteritems():
             if not text or not text.strip():
                 continue
             dist = centroid.DistanceTo(point)
-            if dist < best_dist:
-                best_dist = dist
-                best_text = text.strip()
-        if best_text is not None:
-            result.append((ps_id, best_text))
+            candidates.append((dist, ps_id, ann_id, text.strip()))
+
+    # Sort by distance ascending — closest pairs get priority
+    candidates.sort(key=lambda x: x[0])
+
+    used_ps = set()
+    used_ann = set()
+    result = []
+
+    for dist, ps_id, ann_id, ann_text in candidates:
+        if max_distance is not None and dist > max_distance:
+            continue
+        if ps_id in used_ps:
+            continue
+        if ann_id in used_ann:
+            continue
+        result.append((ps_id, ann_text))
+        used_ps.add(ps_id)
+        used_ann.add(ann_id)
+
     return result
 
 
 def get_face_areas(ps_id):
-    """Explode a polysurface and return all individual face areas sorted descending."""
-    face_ids = rs.ExplodePolysurfaces(ps_id, False)
-    if not face_ids:
+    """Return all individual face areas of a polysurface sorted descending.
+
+    Uses the RhinoCommon API to iterate brep.Faces directly instead of
+    rs.ExplodePolysurfaces, which can miss faces on some geometry types.
+    """
+    rhobj = sc.doc.Objects.Find(ps_id)
+    if rhobj is None:
         return []
+    geom = rhobj.Geometry
+
+    # Extrusion is a lightweight object — convert to Brep first
+    if isinstance(geom, Rhino.Geometry.Extrusion):
+        brep = geom.ToBrep()
+    elif isinstance(geom, Rhino.Geometry.Brep):
+        brep = geom
+    else:
+        return []
+
     areas = []
-    for face_id in face_ids:
-        a = rs.SurfaceArea(face_id)
-        if isinstance(a, (list, tuple)):
-            a = a[0]
-        if a is not None:
-            areas.append(a)
-    rs.DeleteObjects(face_ids)
+    for face in brep.Faces:
+        amp = Rhino.Geometry.AreaMassProperties.Compute(face)
+        if amp is not None:
+            areas.append(amp.Area)
+
     areas.sort(reverse=True)
     return areas
 
